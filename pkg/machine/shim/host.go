@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -524,8 +525,18 @@ func Start(mc *vmconfigs.MachineConfig, mp vmconfigs.VMProvider, opts machine.St
 		}
 	}
 
+	gvproxyPidFile, err := dirs.RuntimeDir.AppendToNewVMFile("gvproxy.pid", nil)
+	if err != nil {
+		return err
+	}
+
+	// Track whether StartVM has been called so the signal handler knows
+	// if there is a VM process that needs to be stopped.
+	var vmStarted atomic.Bool
+
 	// if the machine cannot continue starting due to a signal, ensure the state
-	// reflects the machine is no longer starting
+	// reflects the machine is no longer starting and clean up any processes
+	// that were already launched (VM, gvproxy) to avoid orphaned processes.
 	signalChan := make(chan os.Signal, 1)
 	signal.Notify(signalChan, os.Interrupt, syscall.SIGTERM, syscall.SIGPIPE)
 	go func() {
@@ -536,6 +547,18 @@ func Start(mc *vmconfigs.MachineConfig, mp vmconfigs.VMProvider, opts machine.St
 
 			if err := mc.Write(); err != nil {
 				logrus.Error(err)
+			}
+
+			if vmStarted.Load() {
+				if err := mp.StopVM(mc, true); err != nil {
+					logrus.Errorf("failed to stop VM after signal: %v", err)
+				}
+			}
+
+			if !mp.UseProviderNetworkSetup() {
+				if err := machine.CleanupGVProxy(*gvproxyPidFile); err != nil {
+					logrus.Errorf("failed to clean up gvproxy after signal: %v", err)
+				}
 			}
 
 			os.Exit(1)
@@ -561,11 +584,6 @@ func Start(mc *vmconfigs.MachineConfig, mp vmconfigs.VMProvider, opts machine.St
 		}
 	}()
 
-	gvproxyPidFile, err := dirs.RuntimeDir.AppendToNewVMFile("gvproxy.pid", nil)
-	if err != nil {
-		return err
-	}
-
 	// start gvproxy and set up the API socket forwarding
 	forwardSocketPath, forwardingState, err := startNetworking(mc, mp)
 	if err != nil {
@@ -574,7 +592,6 @@ func Start(mc *vmconfigs.MachineConfig, mp vmconfigs.VMProvider, opts machine.St
 
 	callBackFuncs := machine.CleanUp()
 	defer callBackFuncs.CleanIfErr(&err)
-	go callBackFuncs.CleanOnSignal()
 
 	// Clean up gvproxy if start fails
 	cleanGV := func() error {
@@ -592,6 +609,7 @@ func Start(mc *vmconfigs.MachineConfig, mp vmconfigs.VMProvider, opts machine.St
 	if err != nil {
 		return err
 	}
+	vmStarted.Store(true)
 
 	if WaitForReady == nil {
 		return errors.New("no valid wait function returned")
